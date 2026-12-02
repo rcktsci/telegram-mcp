@@ -104,8 +104,8 @@ a folder with watching enabled is auto-watched and its history loads in full. Wh
 the folder, the next poll drops that folder from the chat's `in_folders`, so agent tokens scoped
 to the folder stop resolving it on their next request — `chats.watching` and stored messages are
 not touched; use the UI watch toggle and history cleanup if you want them gone. Membership in a
-muted folder (watching off) never watches a chat, and the manual watch toggle always wins over
-folder membership.
+muted folder (watching off) never watches a chat; turning the manual watch toggle on always
+watches a chat, while turning it off does not override membership in a watching folder.
 
 ## Database
 
