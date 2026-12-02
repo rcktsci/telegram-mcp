@@ -97,6 +97,16 @@ Environment overrides: `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`
 `UI_MASTER_TOKEN`, `MEDIA_LINKS_PUBLIC_URL`, `MEDIA_LINKS_TTL_SECONDS`,
 `MEDIA_LINKS_MAX_DOWNLOAD_SECONDS`, `MEDIA_LINKS_MAX_DOWNLOAD_MB`.
 
+## Folder watching
+
+Telegram folders (dialog filters) are polled every `folder_poll.interval_seconds`: a chat added to
+a folder with watching enabled is auto-watched and its history loads in full. When a chat leaves
+the folder, the next poll drops that folder from the chat's `in_folders`, so agent tokens scoped
+to the folder stop resolving it on their next request — `chats.watching` and stored messages are
+not touched; use the UI watch toggle and history cleanup if you want them gone. Membership in a
+muted folder (watching off) never watches a chat, and the manual watch toggle always wins over
+folder membership.
+
 ## Database
 
 PostgreSQL is required. The bundled `docker-compose.yml` starts it automatically
