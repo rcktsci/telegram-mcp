@@ -1,8 +1,9 @@
 """Telegram folder (dialog filter) helpers: live fetch + DB persistence.
 
 refresh_folders() is the sweeper hook that persists folder membership
-into chats.in_folders; token scope (auth tokens) resolves against that
-column and never against the live RPC.
+into chats.in_folders and the folder policy overview into the folders
+table; token scope (auth tokens) resolves against the membership column
+and never against the live RPC.
 """
 import json
 import logging
@@ -56,13 +57,40 @@ async def fetch_folders() -> Optional[list[dict]]:
     return await listener.get_folder_overview()
 
 
+async def persist_folder_policy(overview: list[dict]) -> None:
+    """Upsert the folders policy table with what the overview shows now.
+
+    watching is deliberately absent from the write: the flag belongs to
+    the owner (UI/API), new rows take the watched-by-default column
+    default, and existing rows keep whatever the owner decided. Rows for
+    folders no longer in the overview stay put — their last_seen_at goes
+    stale; removal semantics are not this function's job.
+    """
+    if not overview:
+        return
+    async with get_session_factory()() as session:
+        # text() SQL like the other repo updaters: ORM bulk INSERT cannot
+        # executemany without PK values in the params (bupq error).
+        await session.execute(
+            text(
+                "INSERT INTO folders (folder_id, title, last_seen_at) "
+                "VALUES (:fid, :title, now()) "
+                "ON CONFLICT (folder_id) DO UPDATE "
+                "SET title = EXCLUDED.title, last_seen_at = now()"
+            ),
+            [{"fid": folder["folder_id"], "title": folder["title"]} for folder in overview],
+        )
+        await session.commit()
+
+
 async def refresh_folders() -> None:
     """Persist folder membership into chats.in_folders (best-effort).
 
     A member keeps its folder ids in overview order; every other chat gets
     []. None from the fetcher means "no connected client", not "no folders"
     — stored data stays. Fetch or DB failure logs and leaves data as is,
-    so token scope never changes silently on a Telegram hiccup.
+    so token scope never changes silently on a Telegram hiccup. The same
+    overview also upserts the folders policy table (persist_folder_policy).
     """
     try:
         overview = await fetch_folders_connected()
@@ -86,6 +114,7 @@ async def refresh_folders() -> None:
                 )
             await session.commit()
         logger.info(f"refresh_folders: stored folder membership for {len(membership)} chats")
+        await persist_folder_policy(overview)
     except Exception as e:
         logger.warning(f"refresh_folders failed; keeping stored in_folders: {e}", exc_info=True)
 

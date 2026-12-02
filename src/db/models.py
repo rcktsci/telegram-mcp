@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import BigInteger, Boolean, DateTime, Index, Integer, String, Text
+from sqlalchemy import BigInteger, Boolean, DateTime, Index, Integer, String, Text, true
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -34,6 +34,23 @@ class Chat(Base):
     topics: Mapped[Optional[dict]] = mapped_column(JSONB, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
+
+
+class Folder(Base):
+    __tablename__ = "folders"
+
+    # Telegram DialogFilter id is the PK: a folder lives exactly as long as
+    # Telegram shows it, there is no surrogate identity to carry.
+    folder_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    # Acceptance policy: chats in this folder are watched. Owned by the
+    # operator (UI/API) — the overview refresh never flips it; new folders
+    # start watched. The server default carries the "watched by default"
+    # fact for raw-SQL upserts (refresh path), the ORM default mirrors it.
+    watching: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
+    # Last time the live overview showed this folder: staleness marker for
+    # folders deleted on the Telegram side (rows are kept, never deleted).
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
 class Message(Base):
