@@ -31,8 +31,11 @@ history_sweep:
   # Hours between sweep passes
   interval_hours: 6.0
 
-# Folder poll loop: watches Telegram folder (dialog filter) membership and
-# auto-watches new members of folders with watching=True (full-history load).
+# Folder poll loop: watches Telegram folder (dialog filter) membership. Every
+# member of a folder with watching=True gets chats.watching=True (materialized
+# on each poll); chats genuinely new to watching folders are auto-watched with
+# a full-history load, and chats the dialogs sync has not discovered yet are
+# resolved through Telegram directly on the next poll.
 # A chat that leaves the folder loses that scope on the next poll: tokens
 # scoped to the folder stop resolving it, while chats.watching and stored
 # messages stay.
