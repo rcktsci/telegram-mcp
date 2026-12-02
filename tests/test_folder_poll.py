@@ -30,7 +30,7 @@ import logging
 import types
 from datetime import datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from src.db import Chat, Folder, Message, get_session_factory
 from src.telegram.client import TelegramMessage
@@ -204,6 +204,46 @@ async def test_first_pass_after_restart_leaves_longstanding_members_alone(db, mo
     await manager._poll_folders_once()
     assert (await _chat(-100121)).watching is False
     assert loads == []
+
+
+async def test_corrupt_in_folders_cell_does_not_break_the_pass(db, monkeypatch):
+    """A scalar (corrupt) in_folders cell degrades to "no prior membership" —
+    jsonb_array_length on it raises, and without the guard that would kill
+    EVERY poll pass (slice publication, materialization, discovery, durable
+    diff) until manual DB repair. Same jsonb_typeof guard the token-resolve
+    SQL carries (src/mcp/auth.py)."""
+    await _seed_chat(-100991)  # healthy chat: empty in_folders
+    await _seed_chat(-100992)  # corrupted below to a scalar cell
+    async with get_session_factory()() as session:
+        await session.execute(
+            text("UPDATE chats SET in_folders = '5'::jsonb WHERE chat_id = :cid"),
+            {"cid": -100992},
+        )
+        await session.commit()
+
+    await _seed_folder(4, watching=True)
+    _patch_refresh(monkeypatch, [{"folder_id": 4, "title": "f", "chat_ids": [-100991]}])
+
+    manager = _manager(baseline=set(), worker=_FakeWorker(user_id=777))
+    loads: list[tuple[int, int, bool]] = []
+
+    async def fake_load(chat_id, user_id, full_history=False):
+        loads.append((chat_id, user_id, full_history))
+
+    manager.load_history = fake_load
+
+    prior_membership, watching_ids = await manager._read_prior_folder_state()
+    assert -100992 not in prior_membership, "corrupt cell must degrade to no prior membership"
+    assert watching_ids == {4}
+
+    await manager._poll_folders_once()
+
+    chat = await _chat(-100991)
+    assert chat.watching is True, "the pass must complete for healthy chats despite the corrupt cell"
+    assert loads == [(-100991, 777, True)]
+    assert manager._folder_membership_baseline == {(4, -100991)}, (
+        "a corrupt in_folders cell must not abort the pass (an abort leaves the baseline untouched)"
+    )
 
 
 async def test_downtime_addition_auto_watched_on_first_poll_after_restart(db, monkeypatch):

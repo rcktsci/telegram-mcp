@@ -2,7 +2,7 @@ import asyncio
 import logging
 from typing import Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 
 from src.config import get_settings
 from src.db import Chat, ChatRepository, Folder, get_session_factory
@@ -245,11 +245,18 @@ class WorkerManager:
         alone (no mass auto-watch).
         """
         async with get_session_factory()() as session:
+            # jsonb_typeof guard (precedent: the token-resolve SQL in
+            # src/mcp/auth.py): a scalar/corrupt in_folders cell would make
+            # jsonb_array_length raise and kill EVERY poll pass (slice,
+            # materialization, discovery, durable diff) until manual repair.
+            # Non-array (incl. NULL) degrades to length 0 = no membership.
+            array_length = case(
+                (func.jsonb_typeof(Chat.in_folders) == "array", func.jsonb_array_length(Chat.in_folders)),
+                else_=0,
+            )
             rows = (
                 await session.execute(
-                    select(Chat.chat_id, Chat.in_folders).where(
-                        func.coalesce(func.jsonb_array_length(Chat.in_folders), 0) > 0
-                    )
+                    select(Chat.chat_id, Chat.in_folders).where(array_length > 0)
                 )
             ).all()
             folder_rows = (await session.execute(select(Folder))).scalars().all()
