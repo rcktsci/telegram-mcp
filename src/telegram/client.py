@@ -1086,6 +1086,57 @@ class TelegramListener:
             })
         return folders
 
+    async def resolve_entity(self, chat_id: int) -> Optional[dict]:
+        """Resolve one marked chat id through Telegram (get_entity).
+
+        Targeted discovery for the folder poll (final review, I1): a chat
+        added to a watching folder that the dialogs sync has not inserted
+        yet would otherwise wait for the next full sync (~4h) before it
+        can be watched. Returns the dialogs-sync row shape
+        ({chat_id, title, is_group, is_private}) for ChatRepository
+        upsert, or None when Telegram has no such peer (left/hidden) or
+        the RPC failed — the caller keeps the id pending and retries on a
+        later pass. is_group/is_private follow get_dialogs_list's rules,
+        best-effort: they feed the UI filters, nothing else.
+        """
+        if not self._client:
+            return None
+        try:
+            # The overview carries MARKED ids (-100… / negative / raw);
+            # utils.get_peer maps them back to the Peer objects get_entity
+            # accepts (marked ints are not valid get_entity input).
+            entity = await self._client.get_entity(utils.get_peer(chat_id))
+        except Exception as e:
+            logger.warning(f"resolve_entity({chat_id}) failed: {e}")
+            return None
+
+        is_group = False
+        is_private = False
+        if isinstance(entity, (types.User, types.PeerUser)):
+            is_private = True
+        elif isinstance(entity, (types.Channel, types.Chat, types.PeerChannel, types.PeerChat)):
+            if hasattr(entity, 'megagroup') and entity.megagroup:
+                is_group = True
+            elif hasattr(entity, 'broadcast'):
+                is_group = not entity.broadcast
+            elif hasattr(entity, 'participants_count') and entity.participants_count:
+                is_group = True
+
+        title = getattr(entity, "title", None)
+        if not title:
+            username = getattr(entity, "username", None)
+            name = f"{getattr(entity, 'first_name', '') or ''} {getattr(entity, 'last_name', '') or ''}".strip()
+            title = username or name or None
+
+        # Key the row on the MARKED id (the id the overview and chats.chat_id
+        # speak), not on the entity's bare id — same contract as the sync.
+        return {
+            "chat_id": chat_id,
+            "title": title,
+            "is_group": is_group,
+            "is_private": is_private,
+        }
+
     async def listen(self) -> AsyncGenerator[TelegramMessage, None]:
         while self._running:
             try:

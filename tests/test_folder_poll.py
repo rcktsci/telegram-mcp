@@ -1,21 +1,27 @@
-"""Folder poll loop: auto-watch new members of watching folders.
+"""Folder poll loop: watch members of watching folders (durable diff).
 
-Rulings (controller, binding):
+Rulings (final review, binding):
 - the poll loop is independent from the history sweep; every
   folder_poll.interval_seconds with a connected listener it refreshes the
   folder overview through the same source as the refresher
   (fetch_folders_connected(), never the status-checker fallback);
-- membership is diffed against an in-memory baseline; the FIRST pass after a
-  restart records the baseline only — no auto-watch;
-- every new member of a watching folder gets chats.watching=True (that
-  downstream manual override is what later passes and the ingest gate see)
+- the diff basis is DURABLE: chats.in_folders as stored BEFORE refresh
+  overwrites it — a chat that is a watching-folder member now but was
+  NOT a member of any watching folder before (including across a
+  restart) is a genuine addition -> chats.watching=True (owner bound)
   plus the existing full-history load path
   (listener.load_history_for_chat(chat_id, user_id, full_history=True));
-- chats missing from the chats table are skipped with a warning (discovery
-  stays with the dialogs sync);
-- leaving a watching folder does nothing (watching and data stay; access is
-  revoked through in_folders -> token resolve);
-- a failed poll logs and keeps the previous baseline; ingest is never broken.
+- long-standing members (already in a watching folder's stored
+  membership) are never re-onboarded: refresh_folders materializes their
+  flag, the poll queues no reload — the first pass after a restart must
+  not mass-auto-watch;
+- consecutive full-history loads take the sweep-style pause;
+- chats missing from the chats table are discovered through the listener
+  (resolve_entity) when they sit in a WATCHING folder, and are skipped
+  with a warning otherwise (discovery stays with the dialogs sync);
+- leaving a watching folder does nothing (watching and data stay; access
+  is revoked through in_folders -> token resolve);
+- a failed poll logs and keeps the previous state; ingest is never broken.
 """
 
 import asyncio
@@ -33,9 +39,19 @@ from src.telegram.worker import TelegramWorker
 from src.worker.manager import WorkerManager
 
 
-async def _seed_chat(chat_id: int, watching: bool = False, user_id: int | None = None) -> None:
+async def _seed_chat(
+    chat_id: int, watching: bool = False, user_id: int | None = None, in_folders: list | None = None
+) -> None:
     async with get_session_factory()() as session:
-        session.add(Chat(chat_id=chat_id, title="t", watching=watching, user_id=user_id))
+        session.add(
+            Chat(
+                chat_id=chat_id,
+                title="t",
+                watching=watching,
+                user_id=user_id,
+                in_folders=in_folders or [],
+            )
+        )
         await session.commit()
 
 
@@ -91,13 +107,31 @@ class _FakeReadyListener:
         return True
 
 
-def _manager(baseline=None, worker: _FakeWorker | None = None) -> WorkerManager:
+class _FakeDiscoveringListener(_FakeReadyListener):
+    """Listener with resolve_entity for the targeted-discovery path.
+
+    entities maps marked chat ids to the row to return, an Exception to
+    raise, or None (Telegram has no such peer)."""
+
+    def __init__(self, entities: dict[int, object]):
+        self.entities = entities
+        self.calls: list[int] = []
+
+    async def resolve_entity(self, chat_id: int):
+        self.calls.append(chat_id)
+        info = self.entities.get(chat_id)
+        if isinstance(info, Exception):
+            raise info
+        return info
+
+
+def _manager(baseline=None, worker: _FakeWorker | None = None, listener=None) -> WorkerManager:
     manager = WorkerManager()
     manager._running = True
     manager._folder_membership_baseline = baseline
     if worker is not None:
         manager._workers = [worker]
-    manager.get_connected_listener = lambda: _FakeReadyListener()
+    manager.get_connected_listener = lambda: listener if listener is not None else _FakeReadyListener()
     return manager
 
 
@@ -140,8 +174,13 @@ async def test_poll_loop_marks_new_members_watched(db, monkeypatch):
     ], "the merged slice (overview chat_ids x Folder.watching) must be published"
 
 
-async def test_first_pass_after_restart_is_baseline_only(db, monkeypatch):
-    await _seed_chat(-100121)
+async def test_first_pass_after_restart_leaves_longstanding_members_alone(db, monkeypatch):
+    """First pass after a restart: a chat ALREADY in a watching folder's
+    stored membership (in_folders survived the restart) is a long-standing
+    member, not an addition — no mass auto-watch, no full-history reload.
+    Its flag is materialized by refresh_folders (faked out here); the poll
+    itself must not touch it."""
+    await _seed_chat(-100121, in_folders=[4])
     await _seed_folder(4, watching=True)
     _patch_refresh(monkeypatch, [{"folder_id": 4, "title": "f", "chat_ids": [-100121]}])
 
@@ -155,14 +194,198 @@ async def test_first_pass_after_restart_is_baseline_only(db, monkeypatch):
 
     await manager._poll_folders_once()
 
-    assert (await _chat(-100121)).watching is False, "first pass must not auto-watch"
-    assert loads == [], "first pass must not load history"
-    assert manager._folder_membership_baseline == {(4, -100121)}, "first pass records the baseline"
+    chat = await _chat(-100121)
+    assert chat.watching is False, "long-standing member: the poll must not flip the flag"
+    assert chat.user_id is None, "long-standing member: the poll must not rebind the owner"
+    assert loads == [], "first pass must not reload history for a long-standing member"
+    assert manager._folder_membership_baseline == {(4, -100121)}, "the pass still records what it saw"
 
     # Second pass with an unchanged overview: still no diff, no auto-watch.
     await manager._poll_folders_once()
     assert (await _chat(-100121)).watching is False
     assert loads == []
+
+
+async def test_downtime_addition_auto_watched_on_first_poll_after_restart(db, monkeypatch):
+    """I4 (binding ruling): the chat joined a watching folder while the
+    service was DOWN. Its durable in_folders=[7] (muted folder only) is
+    still stored; the FIRST poll pass after the restart must diff against
+    that state and auto-watch it — waiting for a second pass (the old
+    in-memory baseline behavior) would never fire for a stable overview."""
+    await _seed_chat(-100211, in_folders=[7])
+    await _seed_folder(7, watching=False)
+    await _seed_folder(4, watching=True)
+    _patch_refresh(monkeypatch, [{"folder_id": 4, "title": "f", "chat_ids": [-100211]}])
+
+    manager = _manager(baseline=None, worker=_FakeWorker(user_id=777))
+    loads: list[tuple[int, int, bool]] = []
+
+    async def fake_load(chat_id, user_id, full_history=False):
+        loads.append((chat_id, user_id, full_history))
+
+    manager.load_history = fake_load
+
+    await manager._poll_folders_once()
+
+    chat = await _chat(-100211)
+    assert chat.watching is True, "downtime addition must be auto-watched by the first pass"
+    assert chat.user_id == 777, "ownerless addition binds to an available account"
+    assert loads == [(-100211, 777, True)], "full history load must start for the addition"
+    assert get_folder_watch_slice() == [
+        {"folder_id": 4, "watching": True, "chat_ids": [-100211]}
+    ], "the merged slice must be published by the same pass"
+
+
+async def test_already_watching_member_never_reloads_full_history(db, monkeypatch):
+    """I3: a chat that was already watching and already a watching-folder
+    member is not an addition — pass after pass queues no full-history
+    reload, and the owner is never reassigned."""
+    await _seed_chat(-100231, watching=True, user_id=42, in_folders=[4])
+    await _seed_folder(4, watching=True)
+    _patch_refresh(monkeypatch, [{"folder_id": 4, "title": "f", "chat_ids": [-100231]}])
+
+    manager = _manager(baseline=set(), worker=_FakeWorker(user_id=777))
+    loads: list[tuple[int, int, bool]] = []
+
+    async def fake_load(chat_id, user_id, full_history=False):
+        loads.append((chat_id, user_id, full_history))
+
+    manager.load_history = fake_load
+
+    await manager._poll_folders_once()
+    await manager._poll_folders_once()
+
+    chat = await _chat(-100231)
+    assert chat.watching is True
+    assert chat.user_id == 42, "existing owner must not be reassigned"
+    assert loads == [], "no full-history reload for an already-watching member"
+
+
+async def test_full_history_loads_pause_between_chats(db, monkeypatch):
+    """I3: consecutive full-history loads within one pass take the
+    sweep-style pause — a batch onboarding (folder reshuffle, downtime
+    catch-up) must not burst the RPC budget."""
+    monkeypatch.setattr("src.worker.manager.SWEEP_CHAT_PAUSE_SECONDS", 0.05)
+    await _seed_chat(-100241)
+    await _seed_chat(-100242)
+    await _seed_folder(4, watching=True)
+    _patch_refresh(
+        monkeypatch,
+        [{"folder_id": 4, "title": "f", "chat_ids": [-100241, -100242]}],
+    )
+
+    manager = _manager(baseline=set(), worker=_FakeWorker(user_id=777))
+    loop_time = asyncio.get_running_loop().time
+    load_times: list[float] = []
+
+    async def fake_load(chat_id, user_id, full_history=False):
+        load_times.append(loop_time())
+
+    manager.load_history = fake_load
+
+    await manager._poll_folders_once()
+
+    assert len(load_times) == 2
+    gap = load_times[1] - load_times[0]
+    assert gap >= 0.04, f"loads must be separated by the sweep pause, got {gap:.4f}s"
+
+
+async def test_unknown_watching_member_discovered_in_same_pass(db, monkeypatch):
+    """I1 (binding ruling): a watching-folder member the dialogs sync has
+    not inserted yet is resolved through the listener (get_entity),
+    upserted, and auto-watched on the SAME pass — it must not wait up to a
+    full dialogs-sync cycle (~4h) before being watched."""
+    await _seed_folder(4, watching=True)
+    _patch_refresh(monkeypatch, [{"folder_id": 4, "title": "f", "chat_ids": [-100999777]}])
+
+    listener = _FakeDiscoveringListener(
+        {
+            -100999777: {
+                "chat_id": -100999777,
+                "title": "Resolved",
+                "is_group": True,
+                "is_private": False,
+            }
+        }
+    )
+    manager = _manager(baseline=set(), worker=_FakeWorker(user_id=777), listener=listener)
+    loads: list[tuple[int, int, bool]] = []
+
+    async def fake_load(chat_id, user_id, full_history=False):
+        loads.append((chat_id, user_id, full_history))
+
+    manager.load_history = fake_load
+
+    await manager._poll_folders_once()
+
+    chat = await _chat(-100999777)
+    assert chat is not None, "the listener's entity must land as a chats row"
+    assert chat.title == "Resolved"
+    assert chat.is_group is True
+    assert chat.watching is True, "discovery must flow into auto-watch in the same pass"
+    assert chat.user_id == 777, "the discovered row is bound like the dialogs sync stamps"
+    assert loads == [(-100999777, 777, True)]
+    assert listener.calls == [-100999777]
+    assert manager._folder_pending_ids == set(), "discharged from pending once discovered"
+    assert manager._folder_membership_baseline == {(4, -100999777)}
+
+
+async def test_discovery_failure_keeps_pending_and_retries(db, monkeypatch, caplog):
+    """I1 failure path: an unresolvable id invents no row, stays pending
+    (warned once), and is retried on a later pass — where a successful
+    resolution ends in the normal auto-watch."""
+    await _seed_folder(4, watching=True)
+    _patch_refresh(monkeypatch, [{"folder_id": 4, "title": "f", "chat_ids": [-100999666]}])
+
+    listener = _FakeDiscoveringListener({-100999666: RuntimeError("peer not found")})
+    manager = _manager(baseline=set(), worker=_FakeWorker(user_id=777), listener=listener)
+    loads: list[tuple[int, int, bool]] = []
+
+    async def fake_load(chat_id, user_id, full_history=False):
+        loads.append((chat_id, user_id, full_history))
+
+    manager.load_history = fake_load
+
+    with caplog.at_level(logging.WARNING, logger="src.worker.manager"):
+        await manager._poll_folders_once()
+
+    assert await _chat(-100999666) is None, "no chat row may be invented from a failed resolve"
+    assert loads == []
+    assert "-100999666" in caplog.text, "the skipped chat id must be logged as a warning"
+    assert manager._folder_pending_ids == {-100999666}, "unresolved ids stay pending"
+
+    # Next pass: the peer resolves now -> discovery -> auto-watch.
+    listener.entities[-100999666] = {
+        "chat_id": -100999666,
+        "title": "Late",
+        "is_group": False,
+        "is_private": True,
+    }
+    caplog.clear()
+    await manager._poll_folders_once()
+
+    chat = await _chat(-100999666)
+    assert chat is not None
+    assert chat.watching is True
+    assert chat.user_id == 777
+    assert loads == [(-100999666, 777, True)]
+    assert manager._folder_pending_ids == set()
+
+
+async def test_discovery_not_attempted_for_muted_folder_members(db, monkeypatch):
+    """Only WATCHING-folder members consume discovery RPC: a muted folder's
+    unknown member keeps the dialogs sync as its discovery path."""
+    await _seed_folder(5, watching=False)
+    _patch_refresh(monkeypatch, [{"folder_id": 5, "title": "muted", "chat_ids": [-100999555]}])
+
+    listener = _FakeDiscoveringListener({})
+    manager = _manager(baseline=set(), worker=_FakeWorker(user_id=777), listener=listener)
+
+    await manager._poll_folders_once()
+
+    assert listener.calls == [], "muted-folder members must not be resolved via the listener"
+    assert await _chat(-100999555) is None
+    assert manager._folder_pending_ids == {-100999555}
 
 
 async def test_new_member_of_muted_folder_not_watched(db, monkeypatch):
