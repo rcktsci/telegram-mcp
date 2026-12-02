@@ -7,13 +7,36 @@ and never against the live RPC.
 """
 import json
 import logging
-from typing import Optional
+from typing import Iterable, Optional
 
 from sqlalchemy import text
 
 from src.db import get_session_factory
 
 logger = logging.getLogger(__name__)
+
+
+def is_chat_watched(chat_id: int, manual_flag: bool, folders: Iterable[dict]) -> bool:
+    """Single point of truth for "should this chat be ingested".
+
+    folders is the policy slice of the folders table joined with live
+    membership: dicts shaped like the overview entries plus the owner's
+    flag ({"watching": bool, "chat_ids": [...]}); None means no folders
+    known. The decision:
+
+    - manual_flag (the chats.watching override set from the UI) always
+      wins: True watches the chat no matter what the folders say;
+    - otherwise the chat is watched when it is a member of at least one
+      folder whose watching flag is True;
+    - a folder with watching=False contributes nothing: membership there
+      never watches the chat, it can only be outvoted by the override.
+    """
+    if manual_flag:
+        return True
+    for folder in folders or ():
+        if folder.get("watching") and chat_id in (folder.get("chat_ids") or ()):
+            return True
+    return False
 
 
 async def fetch_folders_connected() -> Optional[list[dict]]:

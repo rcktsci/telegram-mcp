@@ -5,6 +5,7 @@ from typing import Optional
 
 from src.db import get_session_factory, MessageRepository, ChatRepository
 from src.telegram.client import TelegramListener
+from src.telegram.folders import is_chat_watched
 
 logger = logging.getLogger(__name__)
 
@@ -148,14 +149,19 @@ class TelegramWorker:
             result = await session.execute(
                 select(Chat).where(
                     Chat.chat_id == message.chat_id,
-                    Chat.watching == True,
                     or_(Chat.user_id == None, Chat.user_id == self.user_id)
                 )
             )
             chat = result.scalar_one_or_none()
-            
+
             if not chat:
-                return  # чат не watching или привязан к другому пользователю
+                return  # чат неизвестен или привязан к другому пользователю
+
+            # Watching = ручной override OR членство в watching-папках —
+            # решает is_chat_watched. Folder policy подключается к решению
+            # в задаче poll loop, пока источник один — chats.watching.
+            if not is_chat_watched(message.chat_id, chat.watching, folders=[]):
+                return  # чат не watching
             
             repo = MessageRepository(session)
             
