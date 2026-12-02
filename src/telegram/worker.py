@@ -32,7 +32,7 @@ class TelegramWorker:
         self._mtproxy_secret = mtproxy_secret
 
     def is_connected(self) -> bool:
-        return self._listener is not None and self._listener._client is not None
+        return self._listener is not None and self._listener.is_connected()
 
     def get_listener(self) -> Optional[TelegramListener]:
         """Live listener (None while the worker has not started yet)."""

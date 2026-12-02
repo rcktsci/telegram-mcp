@@ -2,6 +2,7 @@ import asyncio
 import logging
 import mimetypes
 import os
+import time
 from datetime import datetime
 from typing import Optional, AsyncGenerator
 from dataclasses import dataclass
@@ -17,6 +18,14 @@ from telethon.events import NewMessage, MessageEdited, MessageDeleted
 from telethon import types, functions, utils
 
 logger = logging.getLogger(__name__)
+
+# Супервизор клиента: Telegram/MTProxy рвёт соединение регулярно (видели
+# "Proxy closed the connection after sending initial payload"). Telethon
+# сдаётся после 5 подряд неудачных попыток и оставляет клиента мёртвым
+# навсегда — без своего цикла переподключения папки/sweep умирали до
+# рестарта контейнера. Бэкофф экспоненциальный, с потолком.
+TELEGRAM_RECONNECT_INITIAL_DELAY_SECONDS = 5.0
+TELEGRAM_RECONNECT_MAX_DELAY_SECONDS = 300.0
 
 
 def _convert_datetime(obj):
@@ -252,6 +261,15 @@ class TelegramListener:
         self._running = False
         self._queue: asyncio.Queue = asyncio.Queue()
 
+    def is_connected(self) -> bool:
+        """Real transport state, not just "the client object exists".
+
+        After a dropped connection Telethon keeps the TelegramClient object
+        around, so a presence check alone reports a dead client as alive and
+        blocks the status-checker fallback (the UI then answers 503).
+        """
+        return self._client is not None and self._client.is_connected()
+
     async def _handle_topic_created(self, chat_id: int, topic_id: int, topic_name: str) -> None:
         """Persist a newly created forum topic.
 
@@ -412,7 +430,7 @@ class TelegramListener:
                     if marked:
                         logger.info(f"Message deleted: chat={event.chat_id}, msg_id={msg_id}")
         
-        async def run_telegram_client():
+        async def _connect_once():
             try:
                 await self._client.start()
                 me = await self._client.get_me()
@@ -557,8 +575,38 @@ class TelegramListener:
                 await self._client.disconnected
             except Exception as e:
                 logger.error(f"Telegram client error: {e}")
-        
-        asyncio.create_task(run_telegram_client())
+
+        asyncio.create_task(self._reconnect_loop(_connect_once))
+
+    async def _reconnect_loop(self, connect_once, sleep=asyncio.sleep):
+        """Supervisor: keep the client alive with exponential backoff.
+
+        Telethon gives up after 5 failed attempts and leaves the client
+        disconnected forever; without this loop folders/sweep died until a
+        container restart. A connection that lived long enough counts as
+        healthy and restarts the backoff from the initial delay.
+        """
+        delay = TELEGRAM_RECONNECT_INITIAL_DELAY_SECONDS
+        while self._running:
+            started_at = time.monotonic()
+            await connect_once()
+            if not self._running:
+                break
+            if time.monotonic() - started_at >= TELEGRAM_RECONNECT_MAX_DELAY_SECONDS:
+                delay = TELEGRAM_RECONNECT_INITIAL_DELAY_SECONDS
+            logger.warning(
+                f"Telegram client disconnected; reconnecting in {delay:.0f}s"
+            )
+            if getattr(self, "_ready", None) is not None:
+                self._ready.clear()
+            if getattr(self, "_history_loaded", None) is not None:
+                self._history_loaded.clear()
+            try:
+                await self._client.disconnect()
+            except Exception:
+                pass
+            await sleep(delay)
+            delay = min(delay * 2, TELEGRAM_RECONNECT_MAX_DELAY_SECONDS)
     
     async def _load_history_with_pagination(
         self,

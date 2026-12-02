@@ -42,9 +42,15 @@ async def fetch_folders() -> Optional[list[dict]]:
 
     wm = get_worker_manager()
     listener = wm.get_connected_listener() if wm else None
-    if listener is None:
-        from src.telegram.status import get_status_checker
-        listener = await get_status_checker().get_first_client()
+    if listener is not None:
+        try:
+            return await listener.get_folder_overview()
+        except ConnectionError as e:
+            # Connection can drop between the state check and the RPC:
+            # fall through to the status-checker instead of failing the UI.
+            logger.warning(f"Worker listener disconnected during folder fetch: {e}")
+    from src.telegram.status import get_status_checker
+    listener = await get_status_checker().get_first_client()
     if listener is None:
         return None
     return await listener.get_folder_overview()
