@@ -91,6 +91,7 @@ your MCP client at `http://localhost:8001/mcp` with `Authorization: Bearer <agen
 | `telegram.api_hash`       | Telegram API hash                                  |
 | `telegram.sessions[]`     | Telethon session strings, one per account          |
 | `history_sweep.interval_hours` | History sweep period (default 6.0)            |
+| `folder_poll.interval_seconds` | Folder membership poll period; auto-watches new members of watching folders (default 300) |
 
 Environment overrides: `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`,
 `UI_MASTER_TOKEN`, `MEDIA_LINKS_PUBLIC_URL`, `MEDIA_LINKS_TTL_SECONDS`,
