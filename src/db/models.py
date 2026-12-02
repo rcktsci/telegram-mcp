@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import BigInteger, Boolean, DateTime, Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy import BigInteger, Boolean, DateTime, Index, Integer, String, Text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -39,7 +39,17 @@ class Chat(Base):
 class Message(Base):
     __tablename__ = "messages"
     __table_args__ = (
-        UniqueConstraint("chat_id", "message_id", name="uidx_messages_chat_id_message_id"),
+        # Один индекс на ключ (chat_id, message_id): уникальность (дедуп
+        # при повторных загрузках истории) + поиск сообщений чата.
+        # INCLUDE (is_deleted) несёт признак удаления в индексной записи —
+        # заменяет прежний partial-индекс (WHERE NOT is_deleted) и даёт
+        # index-only scan для фильтра живых сообщений.
+        Index(
+            "uidx_messages_chat_id_message_id",
+            "chat_id", "message_id",
+            unique=True,
+            postgresql_include=["is_deleted"],
+        ),
         Index("idx_messages_chat_id_date", "chat_id", "date"),
         Index("idx_messages_topic_id", "topic_id"),
     )
