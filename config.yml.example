@@ -31,6 +31,12 @@ history_sweep:
   # Hours between sweep passes
   interval_hours: 6.0
 
+# Folder poll loop: watches Telegram folder (dialog filter) membership and
+# auto-watches new members of folders with watching=True (full-history load)
+folder_poll:
+  # Seconds between folder membership polls
+  interval_seconds: 300
+
 # Webhook settings (optional)
 webhook:
   # Enable webhook notifications

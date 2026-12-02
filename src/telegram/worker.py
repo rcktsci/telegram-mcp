@@ -5,7 +5,7 @@ from typing import Optional
 
 from src.db import get_session_factory, MessageRepository, ChatRepository
 from src.telegram.client import TelegramListener
-from src.telegram.folders import is_chat_watched
+from src.telegram.folders import get_folder_watch_slice, is_chat_watched
 
 logger = logging.getLogger(__name__)
 
@@ -112,7 +112,20 @@ class TelegramWorker:
             logger.error(f"Failed to sync dialogs: {e}")
 
     async def _bind_chats_to_user(self):
-        """Привязать чаты без user_id к текущему пользователю."""
+        """Привязать чаты без user_id к текущему пользователю.
+
+        Сознательно ТОЛЬКО watching = TRUE (поведение не расширено, решение
+        по ruling'у задачи poll loop): чаты, auto-watch'нутые poll loop'ом,
+        получают владельца в момент перевода флага (COALESCE, как UI toggle),
+        поэтому bind при старте для них уже ничего не должен доделывать.
+        Чаты, состоящие в watching-папках без chats.watching=True (вступили
+        во время простоя сервиса — первый проход после рестарта по ruling'у
+        baseline-only), сюда сознательно НЕ притягиваются: привязка к
+        произвольному «первому подключённому» аккаунту может отнять
+        владение у аккаунта, в чьих диалогах чат реально есть, и молча
+        уронить его live-сообщения. Их приём живёт через merged slice
+        (is_chat_watched), владельца они не требуют.
+        """
         if not self.user_id:
             logger.warning("Cannot bind chats: user_id not set")
             return
@@ -157,10 +170,12 @@ class TelegramWorker:
             if not chat:
                 return  # чат неизвестен или привязан к другому пользователю
 
-            # Watching = ручной override OR членство в watching-папках —
-            # решает is_chat_watched. Folder policy подключается к решению
-            # в задаче poll loop, пока источник один — chats.watching.
-            if not is_chat_watched(message.chat_id, chat.watching, folders=[]):
+            # Watching = ручной override (chats.watching) OR членство в
+            # watching-папках — решает is_chat_watched. Папки приходят из
+            # merged slice, который poll loop публикует после каждого
+            # прохода (chat_ids из live overview × Folder.watching из БД);
+            # None (нет прохода / рестарт) = решение только по manual flag.
+            if not is_chat_watched(message.chat_id, chat.watching, get_folder_watch_slice()):
                 return  # чат не watching
             
             repo = MessageRepository(session)

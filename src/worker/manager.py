@@ -2,9 +2,11 @@ import asyncio
 import logging
 from typing import Optional
 
+from sqlalchemy import select
+
 from src.config import get_settings
-from src.db import ChatRepository, get_session_factory
-from src.telegram.folders import refresh_folders
+from src.db import Chat, ChatRepository, Folder, get_session_factory
+from src.telegram.folders import publish_folder_watch_slice, refresh_folders
 from src.telegram.worker import TelegramWorker
 
 logger = logging.getLogger(__name__)
@@ -28,6 +30,12 @@ class WorkerManager:
         self._running = False
         self._sweep_task: Optional[asyncio.Task] = None
         self._sweep_now_event = asyncio.Event()
+        # Folder poll: its own task and its own in-memory baseline. The
+        # baseline holds every (folder_id, chat_id) pair the previous pass
+        # saw; None means "no pass yet" — the first pass after a restart
+        # records the baseline only (ruling: no auto-watch on first pass).
+        self._folder_poll_task: Optional[asyncio.Task] = None
+        self._folder_membership_baseline: Optional[set[tuple[int, int]]] = None
 
     async def start(self):
         settings = get_settings()
@@ -57,6 +65,7 @@ class WorkerManager:
         
         self._running = True
         self._sweep_task = asyncio.create_task(self._history_sweep_loop())
+        self._folder_poll_task = asyncio.create_task(self._folder_poll_loop())
 
     async def stop(self):
         self._running = False
@@ -70,6 +79,15 @@ class WorkerManager:
                 # A broken sweep task must not prevent workers from stopping.
                 logger.warning(f"History sweep task failed during stop: {e}")
             self._sweep_task = None
+        if self._folder_poll_task is not None:
+            self._folder_poll_task.cancel()
+            try:
+                await self._folder_poll_task
+            except asyncio.CancelledError:
+                pass
+            except Exception as e:
+                logger.warning(f"Folder poll task failed during stop: {e}")
+            self._folder_poll_task = None
         for worker in self._workers:
             await worker.stop()
         logger.info("All workers stopped")
@@ -160,6 +178,148 @@ class WorkerManager:
                 await asyncio.sleep(SWEEP_CHAT_PAUSE_SECONDS)
         return len(chats), aborted
 
+    async def _folder_poll_loop(self):
+        """Folder membership poll: a cycle SEPARATE from the history sweep.
+
+        Every folder_poll.interval_seconds (with a connected listener) one
+        pass refreshes policy + membership and diffs against the in-memory
+        baseline; new members of watching folders are auto-watched with the
+        existing full-history load. The RPC source is the refresher's own
+        (fetch_folders_connected): never the status-checker fallback, so the
+        poll cannot spin up a second live client.
+        """
+        interval = max(0.01, float(get_settings().folder_poll.interval_seconds))
+        while self._running:
+            # Leading wait: passes fire on schedule only, unlike the sweep
+            # there is no manual wake for the poll.
+            try:
+                await asyncio.sleep(interval)
+            except asyncio.CancelledError:
+                raise
+            listener = self.get_connected_listener()
+            if listener is None:
+                await asyncio.sleep(5)
+                continue
+            if not await listener.wait_ready(timeout=60):
+                # Client object exists but is still handshaking; retry shortly.
+                await asyncio.sleep(5)
+                continue
+            await self._poll_folders_once()
+
+    async def _poll_folders_once(self) -> None:
+        """One folder poll pass: refresh, diff membership, auto-watch new members.
+
+        Failure policy (ruling): any error is logged and the previous
+        baseline AND the previously published slice stay in place — one bad
+        pass must never break ingest or wipe the ingest gate. The baseline
+        advances only after a pass got through the auto-watch write: a
+        failed conversion is retried next interval, which is self-limiting
+        (a DB down fails the refresh too, before any diffing).
+        """
+        try:
+            overview = await refresh_folders()
+            if overview is None:
+                logger.warning("Folder poll: no folder overview; keeping previous membership baseline")
+                return
+
+            slice_ = await self._build_folder_watch_slice(overview)
+            # Publish before diffing: the realtime gate must see the current
+            # folders even when this pass auto-watches nothing.
+            publish_folder_watch_slice(slice_)
+
+            current = {
+                (folder["folder_id"], chat_id)
+                for folder in slice_
+                for chat_id in folder["chat_ids"]
+            }
+            baseline = self._folder_membership_baseline
+            new_pairs = set() if baseline is None else current - baseline
+
+            if baseline is None:
+                logger.info(
+                    f"Folder poll: baseline recorded ({len(current)} memberships); "
+                    "first pass after restart does not auto-watch"
+                )
+            else:
+                watching_folder_ids = {f["folder_id"] for f in slice_ if f["watching"]}
+                new_members = {cid for fid, cid in new_pairs if fid in watching_folder_ids}
+                if new_members:
+                    logger.info(
+                        f"Folder poll: {len(new_members)} new member(s) of watching folders: "
+                        f"{sorted(new_members)}"
+                    )
+                    await self._auto_watch_new_members(new_members)
+
+            self._folder_membership_baseline = current
+        except Exception as e:
+            logger.warning(f"Folder poll pass failed; keeping previous membership baseline: {e}")
+
+    async def _build_folder_watch_slice(self, overview: list[dict]) -> list[dict]:
+        """Merge live membership with the stored folder policy.
+
+        chat_ids come from the live overview, watching from the Folder row
+        (the refresh upserted rows for every folder in this overview first,
+        so a missing row is pathological; it defaults to watched, the same
+        "new folders start watched" default the table carries).
+        """
+        async with get_session_factory()() as session:
+            rows = (await session.execute(select(Folder))).scalars().all()
+        watching_by_id = {row.folder_id: bool(row.watching) for row in rows}
+        return [
+            {
+                "folder_id": folder["folder_id"],
+                "watching": watching_by_id.get(folder["folder_id"], True),
+                "chat_ids": list(folder.get("chat_ids") or ()),
+            }
+            for folder in overview
+        ]
+
+    async def _auto_watch_new_members(self, chat_ids: set[int]) -> None:
+        """chats.watching=True for each new member + the full-history load.
+
+        Same path as the UI watching toggle: an ownerless chat binds to an
+        available account (COALESCE — an existing owner is never reassigned),
+        then load_history runs with full_history=True (no separate backfill
+        strategy). Chats missing from the chats table are skipped with a
+        warning: no title, so no row can be invented from the overview;
+        discovery stays with the dialogs sync.
+        """
+        default_user = self.pick_user_id()
+        loads: list[tuple[int, int]] = []
+        async with get_session_factory()() as session:
+            rows = (
+                await session.execute(select(Chat).where(Chat.chat_id.in_(chat_ids)))
+            ).scalars().all()
+            by_chat_id = {row.chat_id: row for row in rows}
+            for chat_id in sorted(chat_ids - set(by_chat_id)):
+                logger.warning(
+                    f"Folder poll: chat {chat_id} is not in chats (dialogs sync has not seen it); "
+                    "skipping auto-watch"
+                )
+            for chat_id, chat in sorted(by_chat_id.items()):
+                chat.watching = True
+                user_id = chat.user_id if chat.user_id is not None else default_user
+                if chat.user_id is None and user_id is not None:
+                    chat.user_id = user_id
+                if user_id is None:
+                    logger.warning(
+                        f"Folder poll: watching enabled for chat {chat_id} "
+                        "but no account available to own it"
+                    )
+                    continue
+                loads.append((chat_id, user_id))
+            await session.commit()
+
+        for chat_id, user_id in loads:
+            if not self._running:
+                return
+            try:
+                await self.load_history(chat_id, user_id, full_history=True)
+            except Exception as e:
+                # One broken load must not stop the others; the sweep covers
+                # the chat later anyway (it is watching now).
+                logger.warning(f"Folder poll: history load failed for chat {chat_id}: {e}")
+
     @property
     def is_running(self) -> bool:
         return self._running
@@ -192,11 +352,16 @@ class WorkerManager:
                 return listener
         return None
 
-    async def load_history(self, chat_id: int, user_id: int):
-        """Trigger history load for a specific chat."""
+    async def load_history(self, chat_id: int, user_id: int, full_history: bool = False):
+        """Trigger history load for a specific chat.
+
+        full_history=True is the folder poll's auto-watch path (complete
+        backfill through the existing loader); the UI toggle keeps the
+        default (new messages since the last sync).
+        """
         for worker in self._workers:
             if worker.is_connected() and worker.user_id == user_id:
                 logger.info(f"Loading history for chat {chat_id} on worker {worker.session_string[-4:]}")
-                await worker.load_history_for_chat(chat_id)
+                await worker.load_history_for_chat(chat_id, full_history=full_history)
                 return
         logger.warning(f"No connected worker found to load history for chat {chat_id}")

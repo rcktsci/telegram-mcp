@@ -106,7 +106,7 @@ async def persist_folder_policy(overview: list[dict]) -> None:
         await session.commit()
 
 
-async def refresh_folders() -> None:
+async def refresh_folders() -> Optional[list[dict]]:
     """Persist folder membership into chats.in_folders (best-effort).
 
     A member keeps its folder ids in overview order; every other chat gets
@@ -114,12 +114,18 @@ async def refresh_folders() -> None:
     — stored data stays. Fetch or DB failure logs and leaves data as is,
     so token scope never changes silently on a Telegram hiccup. The same
     overview also upserts the folders policy table (persist_folder_policy).
+
+    Returns the overview snapshot this call persisted (policy + membership
+    were written from exactly these rows), or None when there was no
+    connected client or the write failed. The folder poll loop diffs
+    membership against this very snapshot, so the diff and the stored
+    state can never disagree.
     """
     try:
         overview = await fetch_folders_connected()
         if overview is None:
             logger.warning("refresh_folders: no connected worker for folder overview; keeping stored in_folders")
-            return
+            return None
 
         membership: dict[int, list[int]] = {}
         for folder in overview:
@@ -138,8 +144,33 @@ async def refresh_folders() -> None:
             await session.commit()
         logger.info(f"refresh_folders: stored folder membership for {len(membership)} chats")
         await persist_folder_policy(overview)
+        return overview
     except Exception as e:
         logger.warning(f"refresh_folders failed; keeping stored in_folders: {e}", exc_info=True)
+        return None
+
+
+# The merged policy slice the folder poll loop publishes after every pass:
+# chat_ids from the live overview joined with Folder.watching from the DB.
+# Consumers read it in-process (the realtime ingest gate) — nobody here
+# re-fetches Telegram per message.
+_folder_watch_slice: Optional[list[dict]] = None
+
+
+def publish_folder_watch_slice(slice_: Optional[list[dict]]) -> None:
+    """Publish the latest merged policy slice for in-process consumers.
+
+    None clears it (used at test boundaries); a failed poll keeps the
+    previous slice instead of publishing None, so ingest gating never
+    regresses to manual-only because of one bad pass.
+    """
+    global _folder_watch_slice
+    _folder_watch_slice = slice_
+
+
+def get_folder_watch_slice() -> Optional[list[dict]]:
+    """Latest merged slice ({watching: bool, chat_ids: [...]}) or None."""
+    return _folder_watch_slice
 
 # shortcut: состав in_folders обновляется через «первого подключённого»
 # аккаунта (get_connected_listener); смена первого аккаунта в конфиге меняет

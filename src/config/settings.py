@@ -54,6 +54,17 @@ class HistorySweepSettings(BaseSettings):
     interval_hours: float = 6.0
 
 
+class FolderPollSettings(BaseSettings):
+    """Interval of the folder (dialog filter) membership poll loop.
+
+    A separate WorkerManager cycle: refreshes the folder overview, diffs
+    membership against the in-memory baseline and auto-watches new members
+    of watching folders (chats.watching=True + full-history load). 300s
+    keeps the change latency inside the 2-5 minutes the owner allowed for.
+    """
+    interval_seconds: int = 300
+
+
 class WebhookSettings(BaseSettings):
     enabled: bool = False
     url: str = ""
@@ -80,6 +91,7 @@ class Settings(BaseSettings):
     telegram: TelegramSettings = Field(default_factory=TelegramSettings)
     worker: WorkerSettings = Field(default_factory=WorkerSettings)
     history_sweep: HistorySweepSettings = Field(default_factory=HistorySweepSettings)
+    folder_poll: FolderPollSettings = Field(default_factory=FolderPollSettings)
     webhook: WebhookSettings = Field(default_factory=WebhookSettings)
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
     media_links: MediaLinksSettings = Field(default_factory=MediaLinksSettings)
@@ -173,6 +185,9 @@ def get_settings() -> Settings:
         ),
         history_sweep=HistorySweepSettings(
             interval_hours=float(yaml_config.get("history_sweep", {}).get("interval_hours", 6.0))
+        ),
+        folder_poll=FolderPollSettings(
+            interval_seconds=int(yaml_config.get("folder_poll", {}).get("interval_seconds", 300))
         ),
         webhook=WebhookSettings(
             enabled=yaml_config.get("webhook", {}).get("enabled", False),
