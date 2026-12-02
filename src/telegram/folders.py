@@ -16,7 +16,7 @@ from src.db import get_session_factory
 logger = logging.getLogger(__name__)
 
 
-def is_chat_watched(chat_id: int, manual_flag: bool, folders: Iterable[dict]) -> bool:
+def is_chat_watched(chat_id: int, manual_flag: bool, folders: Optional[Iterable[dict]]) -> bool:
     """Single point of truth for "should this chat be ingested".
 
     folders is the policy slice of the folders table joined with live

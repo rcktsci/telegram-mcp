@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy import select
 
-from src.db import Chat, ChatRepository, get_session_factory
+from src.db import Chat, ChatRepository, Message, get_session_factory
 from src.telegram.client import TelegramMessage
 from src.telegram.worker import TelegramWorker
 
@@ -76,3 +76,30 @@ async def test_message_for_foreign_user_is_ignored(db):
 
     chat = await _get_chat(102)
     assert chat.max_message_id is None
+
+
+async def test_message_for_non_watching_chat_is_ignored(db):
+    """The watching gate moved from the SQL filter to is_chat_watched
+    (Task 2): a chat whose manual flag is False must not be ingested —
+    no message row and no bounds — or a deleted gate would silently
+    turn ingestion on for every chat."""
+    await _seed_chat(103, user_id=42, watching=False)
+    worker = TelegramWorker(session_string="test", api_id=1, api_hash="h")
+    worker.user_id = 42
+
+    await worker._process_message(_msg(103, 6))
+
+    async with get_session_factory()() as session:
+        stored = (
+            await session.execute(
+                select(Message).where(
+                    Message.chat_id == 103,
+                    Message.message_id == 6,
+                )
+            )
+        ).scalar_one_or_none()
+    assert stored is None  # message not persisted
+
+    chat = await _get_chat(103)
+    assert chat.max_message_id is None
+    assert chat.min_message_id is None
