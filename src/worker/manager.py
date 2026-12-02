@@ -22,6 +22,15 @@ SWEEP_CHAT_PAUSE_SECONDS = 2
 SWEEP_RETRY_DELAY_SECONDS = 5 * 60
 SWEEP_RETRY_DELAY_MAX_SECONDS = 60 * 60
 
+# Short grace before the FIRST folder poll pass: enough for the startup
+# dialogs upsert to land, without waiting a full interval. The sooner the
+# baseline is recorded and the slice published, the smaller the restart
+# blind spot (chats that joined watching folders while the service was
+# down). The first pass stays baseline-only (ruling) — only its timing is
+# prompt. While no baseline exists (first pass not yet successful) the loop
+# keeps retrying on this grace.
+FOLDER_POLL_FIRST_PASS_DELAY_SECONDS = 5
+
 
 class WorkerManager:
     def __init__(self):
@@ -31,11 +40,15 @@ class WorkerManager:
         self._sweep_task: Optional[asyncio.Task] = None
         self._sweep_now_event = asyncio.Event()
         # Folder poll: its own task and its own in-memory baseline. The
-        # baseline holds every (folder_id, chat_id) pair the previous pass
-        # saw; None means "no pass yet" — the first pass after a restart
-        # records the baseline only (ruling: no auto-watch on first pass).
+        # baseline holds every (folder_id, chat_id) pair of KNOWN chats the
+        # previous pass saw; None means "no pass yet" — the first pass after
+        # a restart records the baseline only (ruling: no auto-watch on
+        # first pass). Pending ids are folder members the dialogs sync has
+        # not created rows for yet: excluded from the baseline so a later
+        # pass auto-watches them once the rows appear.
         self._folder_poll_task: Optional[asyncio.Task] = None
         self._folder_membership_baseline: Optional[set[tuple[int, int]]] = None
+        self._folder_pending_ids: set[int] = set()
 
     async def start(self):
         settings = get_settings()
@@ -181,19 +194,22 @@ class WorkerManager:
     async def _folder_poll_loop(self):
         """Folder membership poll: a cycle SEPARATE from the history sweep.
 
-        Every folder_poll.interval_seconds (with a connected listener) one
-        pass refreshes policy + membership and diffs against the in-memory
-        baseline; new members of watching folders are auto-watched with the
-        existing full-history load. The RPC source is the refresher's own
-        (fetch_folders_connected): never the status-checker fallback, so the
-        poll cannot spin up a second live client.
+        The FIRST pass fires after a short startup grace (not a full
+        interval): it records the baseline and publishes the slice promptly,
+        which keeps the restart blind spot small; it never auto-watches
+        (ruling). While no baseline exists yet (the first pass has not
+        succeeded) the loop retries on the short grace; afterwards passes
+        wait folder_poll.interval_seconds. The RPC source is the refresher's
+        own (fetch_folders_connected): never the status-checker fallback,
+        so the poll cannot spin up a second live client.
         """
         interval = max(0.01, float(get_settings().folder_poll.interval_seconds))
+        wait = FOLDER_POLL_FIRST_PASS_DELAY_SECONDS
         while self._running:
             # Leading wait: passes fire on schedule only, unlike the sweep
             # there is no manual wake for the poll.
             try:
-                await asyncio.sleep(interval)
+                await asyncio.sleep(wait)
             except asyncio.CancelledError:
                 raise
             listener = self.get_connected_listener()
@@ -205,6 +221,15 @@ class WorkerManager:
                 await asyncio.sleep(5)
                 continue
             await self._poll_folders_once()
+            # A pass that recorded the baseline switches to the full
+            # interval; a failed first pass (overview/DB error) retries on
+            # the short grace instead of idling an interval without a
+            # baseline and without a published slice.
+            wait = (
+                interval
+                if self._folder_membership_baseline is not None
+                else FOLDER_POLL_FIRST_PASS_DELAY_SECONDS
+            )
 
     async def _poll_folders_once(self) -> None:
         """One folder poll pass: refresh, diff membership, auto-watch new members.
@@ -227,10 +252,28 @@ class WorkerManager:
             # folders even when this pass auto-watches nothing.
             publish_folder_watch_slice(slice_)
 
+            all_ids = {cid for folder in slice_ for cid in folder["chat_ids"]}
+            known_ids = await self._known_chat_ids(all_ids)
+            # Chats the dialogs sync has not created rows for yet stay OUT
+            # of the baseline (kept pending, warned once per new appearance):
+            # when the sync later inserts the row, their pair is still new
+            # and the very next pass auto-watches them — discovery via the
+            # sync must not swallow the auto-watch.
+            unknown_ids = all_ids - known_ids
+            fresh_unknown = unknown_ids - self._folder_pending_ids
+            if fresh_unknown:
+                logger.warning(
+                    f"Folder poll: {len(fresh_unknown)} chat(s) not in chats yet (dialogs sync "
+                    f"has not seen them); kept pending for a later pass: {sorted(fresh_unknown)}"
+                )
+            self._folder_pending_ids = unknown_ids
+
+            # Only known chats enter the baseline (see pending above).
             current = {
                 (folder["folder_id"], chat_id)
                 for folder in slice_
                 for chat_id in folder["chat_ids"]
+                if chat_id in known_ids
             }
             baseline = self._folder_membership_baseline
             new_pairs = set() if baseline is None else current - baseline
@@ -274,15 +317,23 @@ class WorkerManager:
             for folder in overview
         ]
 
+    async def _known_chat_ids(self, chat_ids: set[int]) -> set[int]:
+        """Subset of chat_ids that already has a chats row (dialogs sync seen it)."""
+        if not chat_ids:
+            return set()
+        async with get_session_factory()() as session:
+            rows = await session.execute(select(Chat.chat_id).where(Chat.chat_id.in_(chat_ids)))
+        return {row[0] for row in rows.all()}
+
     async def _auto_watch_new_members(self, chat_ids: set[int]) -> None:
         """chats.watching=True for each new member + the full-history load.
 
         Same path as the UI watching toggle: an ownerless chat binds to an
         available account (COALESCE — an existing owner is never reassigned),
         then load_history runs with full_history=True (no separate backfill
-        strategy). Chats missing from the chats table are skipped with a
-        warning: no title, so no row can be invented from the overview;
-        discovery stays with the dialogs sync.
+        strategy). The pass passes only ids that already have a row (unknown
+        ones are kept pending and warned there); discovery stays with the
+        dialogs sync.
         """
         default_user = self.pick_user_id()
         loads: list[tuple[int, int]] = []
@@ -290,24 +341,18 @@ class WorkerManager:
             rows = (
                 await session.execute(select(Chat).where(Chat.chat_id.in_(chat_ids)))
             ).scalars().all()
-            by_chat_id = {row.chat_id: row for row in rows}
-            for chat_id in sorted(chat_ids - set(by_chat_id)):
-                logger.warning(
-                    f"Folder poll: chat {chat_id} is not in chats (dialogs sync has not seen it); "
-                    "skipping auto-watch"
-                )
-            for chat_id, chat in sorted(by_chat_id.items()):
+            for chat in sorted(rows, key=lambda c: c.chat_id):
                 chat.watching = True
                 user_id = chat.user_id if chat.user_id is not None else default_user
                 if chat.user_id is None and user_id is not None:
                     chat.user_id = user_id
                 if user_id is None:
                     logger.warning(
-                        f"Folder poll: watching enabled for chat {chat_id} "
+                        f"Folder poll: watching enabled for chat {chat.chat_id} "
                         "but no account available to own it"
                     )
                     continue
-                loads.append((chat_id, user_id))
+                loads.append((chat.chat_id, user_id))
             await session.commit()
 
         for chat_id, user_id in loads:

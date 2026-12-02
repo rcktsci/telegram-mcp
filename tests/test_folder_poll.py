@@ -185,9 +185,10 @@ async def test_new_member_of_muted_folder_not_watched(db, monkeypatch):
     assert manager._folder_membership_baseline == {(4, -100131)}
 
 
-async def test_unknown_chat_skipped_with_warning(db, monkeypatch, caplog):
+async def test_unknown_chat_kept_pending_with_warning(db, monkeypatch, caplog):
     """A chat that is not in the chats table cannot be upserted (no title):
-    it is skipped with a warning; discovery stays with the dialogs sync."""
+    it is skipped with a warning AND kept out of the baseline (pending), so
+    the pass after the dialogs sync creates the row can still auto-watch it."""
     await _seed_chat(-100141)
     await _seed_folder(4, watching=True)
     _patch_refresh(
@@ -210,7 +211,44 @@ async def test_unknown_chat_skipped_with_warning(db, monkeypatch, caplog):
     assert await _chat(-100999888) is None, "no chat row may be invented from the overview"
     assert loads == [(-100141, 777, True)], "only the known chat gets a history load"
     assert "-100999888" in caplog.text, "the skipped chat id must be logged as a warning"
-    assert manager._folder_membership_baseline == {(4, -100141), (4, -100999888)}
+    assert manager._folder_membership_baseline == {(4, -100141)}, (
+        "unknown ids must NOT enter the baseline: discovery via the dialogs sync "
+        "must still end in auto-watch on a later pass"
+    )
+    assert manager._folder_pending_ids == {-100999888}, "unknown ids stay pending"
+
+
+async def test_pending_chat_auto_watched_after_dialog_sync_creates_row(db, monkeypatch):
+    """Pass 1: the chat is unknown -> pending, not watched. The dialogs sync
+    then inserts the row; the next pass sees its pair as new -> watching=True
+    + full history."""
+    await _seed_folder(4, watching=True)
+    _patch_refresh(monkeypatch, [{"folder_id": 4, "title": "f", "chat_ids": [-100181]}])
+
+    manager = _manager(baseline=set(), worker=_FakeWorker(user_id=777))
+    loads: list[tuple[int, int, bool]] = []
+
+    async def fake_load(chat_id, user_id, full_history=False):
+        loads.append((chat_id, user_id, full_history))
+
+    manager.load_history = fake_load
+
+    await manager._poll_folders_once()
+    assert (await _chat(-100181)) is None
+    assert loads == []
+    assert manager._folder_membership_baseline == set(), "unknown pair must not be baselined"
+    assert manager._folder_pending_ids == {-100181}
+
+    # The dialogs sync discovers the chat; the next poll pass must watch it.
+    await _seed_chat(-100181)
+    await manager._poll_folders_once()
+
+    chat = await _chat(-100181)
+    assert chat.watching is True, "discovery via the dialogs sync must end in auto-watch"
+    assert chat.user_id == 777
+    assert loads == [(-100181, 777, True)]
+    assert manager._folder_membership_baseline == {(4, -100181)}
+    assert manager._folder_pending_ids == set(), "discharged from pending once known"
 
 
 async def test_leaving_watching_folder_changes_nothing(db, monkeypatch):
@@ -283,6 +321,8 @@ async def test_folder_poll_loop_runs_on_interval(monkeypatch):
         folder_poll=types.SimpleNamespace(interval_seconds=0.05),
     )
     monkeypatch.setattr("src.worker.manager.get_settings", lambda: cfg)
+    # Startup grace is not this test's subject; shrink it to see the passes.
+    monkeypatch.setattr("src.worker.manager.FOLDER_POLL_FIRST_PASS_DELAY_SECONDS", 0.02)
 
     manager = WorkerManager()
     manager._running = True
@@ -292,6 +332,7 @@ async def test_folder_poll_loop_runs_on_interval(monkeypatch):
 
     async def fake_pass():
         passes.append(1)
+        manager._folder_membership_baseline = set()  # a real pass records the baseline
 
     manager._poll_folders_once = fake_pass
 
@@ -299,6 +340,44 @@ async def test_folder_poll_loop_runs_on_interval(monkeypatch):
     try:
         await asyncio.sleep(0.3)
         assert len(passes) >= 2, "poll loop must keep running passes on its own interval"
+    finally:
+        manager._running = False
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
+async def test_first_pass_runs_promptly_after_listener_ready(monkeypatch):
+    """The FIRST pass fires after a short startup grace, not a full interval:
+    baseline and slice land promptly (small restart blind spot). Afterwards
+    passes wait the full interval."""
+    cfg = types.SimpleNamespace(
+        history_sweep=types.SimpleNamespace(interval_hours=1.0),
+        folder_poll=types.SimpleNamespace(interval_seconds=600),
+    )
+    monkeypatch.setattr("src.worker.manager.get_settings", lambda: cfg)
+    monkeypatch.setattr("src.worker.manager.FOLDER_POLL_FIRST_PASS_DELAY_SECONDS", 0.05)
+
+    manager = WorkerManager()
+    manager._running = True
+    manager.get_connected_listener = lambda: _FakeReadyListener()
+
+    loop_time = asyncio.get_running_loop().time
+    passes: list[float] = []
+
+    async def fake_pass():
+        passes.append(loop_time())
+        manager._folder_membership_baseline = set()  # a real pass records the baseline
+
+    manager._poll_folders_once = fake_pass
+
+    started = loop_time()
+    task = asyncio.create_task(manager._folder_poll_loop())
+    try:
+        await asyncio.sleep(0.4)
+        assert passes, "first pass must run without waiting the 600s interval"
+        assert passes[0] - started < 1.0, "first pass must be prompt (startup grace, not interval)"
+        assert len(passes) == 1, "after the baseline exists, waits are the full interval"
     finally:
         manager._running = False
         task.cancel()
