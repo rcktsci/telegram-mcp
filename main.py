@@ -18,7 +18,7 @@ from src.mcp.server import mcp_server
 from src.mcp.auth import BearerAuthMiddleware
 from src.telegram.webhook import WebhookRunner
 from src.telegram.status import get_status_checker
-from src.telegram.folders import refresh_folders
+from src.telegram.folders import reconcile_folder_watching, refresh_folders
 from src.api.ui import ui_app
 from src.api.auth import MasterTokenMiddleware
 from src.telegram.client import MEDIA_CACHE_DIR, cleanup_media_tmp_files
@@ -134,6 +134,12 @@ async def main():
             # (worker.is_connected only checks the client object) — wait_ready
             # guards the single prime from dying on a half-open client.
             if listener is not None and await listener.wait_ready(timeout=5.0):
+                # Watching derives from tokens: reconcile BEFORE the prime,
+                # so a stale watching=True row of a token-less folder
+                # (migration 019 leaves legacy rows untouched) cannot have
+                # its members materialized here — same head-of-pass order
+                # as the folder poll and the sweep pass.
+                await reconcile_folder_watching()
                 await refresh_folders()
                 return
             await asyncio.sleep(1.0)

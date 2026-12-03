@@ -170,8 +170,14 @@ class WorkerManager:
 
     async def _sweep_all_watching_chats(self, listener) -> tuple[int, int]:
         """Sweep every watching chat once. Returns (total, aborted) chats."""
-        # Folder membership feeds token scoping: one overview refresh per
-        # pass, best-effort (refresh_folders logs failures, keeps old data).
+        # Watching derives from tokens: reconcile BEFORE the refresh, so a
+        # stale watching=True row of a token-less folder (migration 019
+        # leaves legacy rows untouched) cannot have its members materialized
+        # through this pass — same head-of-pass order as the folder poll and
+        # the startup prime. Folder membership then feeds token scoping: one
+        # overview refresh per pass, best-effort (refresh_folders logs
+        # failures, keeps old data).
+        await reconcile_folder_watching()
         await refresh_folders()
         user_id = next((w.user_id for w in self._workers if w.get_listener() is listener), None)
         async with get_session_factory()() as session:

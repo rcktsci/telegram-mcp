@@ -225,6 +225,36 @@ async def test_sweep_pass_refreshes_folders(db, monkeypatch):
     assert calls == [True]
 
 
+async def test_sweep_pass_reconciles_watching_before_refresh(db, monkeypatch):
+    """C (final review): the sweep pass reconciles folders.watching from the
+    auth tokens BEFORE refresh_folders materializes members. A stale
+    watching=True row with no token behind it (migration 019 leaves legacy
+    rows untouched) must not have its members materialized by the sweep —
+    that would resurrect the unrequested auto-watching this branch stops.
+    Runs before the first poll is possible (startup prime) and after a
+    token deletion, so the sweep cannot lean on the poll's reconcile."""
+    await _seed_chat(1400, watching=False)
+    await _seed_folder(4, watching=True)  # STALE row: no auth token below
+
+    async def fake_fetch():
+        return [{"folder_id": 4, "title": "Work", "chat_ids": [1400]}]
+
+    # REAL refresh_folders (only the Telegram fetch is faked): the
+    # materialization under test lives there.
+    monkeypatch.setattr(folders_module, "fetch_folders_connected", fake_fetch)
+
+    from src.worker.manager import WorkerManager
+
+    manager = WorkerManager()
+    total, aborted = await manager._sweep_all_watching_chats(_FakeSweepListener())
+
+    assert (total, aborted) == (0, 0)
+    assert (await _read_chat(1400)).watching is False, (
+        "stale watching=True with no token: the sweep must reconcile first, "
+        "so its member is NOT materialized"
+    )
+
+
 async def test_refresh_materializes_watching_for_folder_members(db, monkeypatch):
     """C1 (binding ruling): EVERY known member of a watching folder gets
     chats.watching=True — not only members added between two passes. The
