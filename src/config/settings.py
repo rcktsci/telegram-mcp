@@ -57,10 +57,14 @@ class HistorySweepSettings(BaseSettings):
 class FolderPollSettings(BaseSettings):
     """Interval of the folder (dialog filter) membership poll loop.
 
-    A separate WorkerManager cycle: refreshes the folder overview, diffs
-    membership against the in-memory baseline and auto-watches new members
-    of watching folders (chats.watching=True + full-history load). 300s
-    keeps the change latency inside the 2-5 minutes the owner allowed for.
+    A separate WorkerManager cycle: reconciles folders.watching from the
+    auth tokens (a folder is watching exactly while at least one token
+    lists it), refreshes the folder overview, materializes
+    chats.watching=True for every known member of a watching folder, and
+    auto-watches members genuinely new to watching folders (owner bind +
+    full-history load) against the durable chats.in_folders diff basis.
+    300s keeps the change latency inside the 2-5 minutes the owner
+    allowed for.
     """
     interval_seconds: int = 300
 

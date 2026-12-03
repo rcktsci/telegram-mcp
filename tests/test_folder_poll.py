@@ -469,15 +469,24 @@ async def test_new_member_of_muted_folder_not_watched(db, monkeypatch):
 
 
 async def test_poll_pass_reconciles_watching_from_tokens(db, monkeypatch):
-    """The pass derives watching from auth_tokens BEFORE reading prior
-    state and building the slice: a token created for a muted folder makes
-    the very next pass flip the slice (and materialize the member); a
-    deleted token mutes the folder on a later pass while the chat keeps
-    its flag."""
-    await _seed_chat(-100391)
+    """The pass derives watching from auth_tokens BEFORE reading prior state
+    and building the slice — through the REAL refresh_folders (only the
+    Telegram overview fetch is faked). Activating a token for a folder
+    materializes its KNOWN members (chats.watching=True) with NO history
+    reload and NO owner rebind, while a chat that JOINS the folder in a
+    later pass is a genuine addition (full-history load + owner bind). A
+    deleted token mutes the folder on a later pass; the chats keep their
+    flags (unwatching is out of scope)."""
+    await _seed_chat(-100391, user_id=42, in_folders=[4])  # known member, owner-set
+    await _seed_chat(-100392)  # joins the folder in the activating pass
     await _seed_folder(4, watching=False)  # row exists, muted: no token yet
 
-    _patch_refresh(monkeypatch, [{"folder_id": 4, "title": "f", "chat_ids": [-100391]}])
+    overview: list[dict] = [{"folder_id": 4, "title": "f", "chat_ids": [-100391]}]
+
+    async def fake_fetch():
+        return [dict(folder, chat_ids=list(folder["chat_ids"])) for folder in overview]
+
+    monkeypatch.setattr("src.telegram.folders.fetch_folders_connected", fake_fetch)
     manager = _manager(baseline=set(), worker=_FakeWorker(user_id=777))
     loads: list[tuple[int, int, bool]] = []
 
@@ -486,36 +495,50 @@ async def test_poll_pass_reconciles_watching_from_tokens(db, monkeypatch):
 
     manager.load_history = fake_load
 
-    await manager._poll_folders_once()
-    assert (await _chat(-100391)).watching is False, "no token -> folder stays muted"
-    assert get_folder_watch_slice() == [
-        {"folder_id": 4, "watching": False, "chat_ids": [-100391]}
-    ]
+    try:
+        await manager._poll_folders_once()
+        assert (await _chat(-100391)).watching is False, "no token -> folder stays muted"
+        assert get_folder_watch_slice() == [
+            {"folder_id": 4, "watching": False, "chat_ids": [-100391]}
+        ]
 
-    # The token appears (UI/API) -> the NEXT pass reconciles watching and
-    # publishes the fresh flag in the same pass.
-    await _seed_token([4])
-    await manager._poll_folders_once()
-    chat = await _chat(-100391)
-    assert chat.watching is True, "token appeared -> folder watched, member auto-watched"
-    assert chat.user_id == 777
-    assert loads == [(-100391, 777, True)]
-    assert get_folder_watch_slice() == [
-        {"folder_id": 4, "watching": True, "chat_ids": [-100391]}
-    ]
+        # The token appears (UI/API) and a second chat joins the folder:
+        # the NEXT pass reconciles watching, the real refresh materializes
+        # the known member, and the joiner is a genuine addition.
+        await _seed_token([4])
+        overview[0]["chat_ids"].append(-100392)
+        await manager._poll_folders_once()
 
-    # The token is deleted -> the next pass mutes the folder; the chat is
-    # NOT unloaded (unwatching existing chats is out of scope).
-    async with get_session_factory()() as session:
-        await session.execute(text("DELETE FROM auth_tokens"))
-        await session.commit()
-    await manager._poll_folders_once()
-    assert get_folder_watch_slice() == [
-        {"folder_id": 4, "watching": False, "chat_ids": [-100391]}
-    ]
-    assert (await _chat(-100391)).watching is True, "muting never unloads chats"
-    assert loads == [(-100391, 777, True)], "no history reload after the mute"
-    publish_folder_watch_slice(None)
+        member = await _chat(-100391)
+        assert member.watching is True, (
+            "token appeared -> folder watched, known member materialized"
+        )
+        assert member.user_id == 42, "materialization must not rebind the owner"
+        joiner = await _chat(-100392)
+        assert joiner.watching is True, "chat new to the watching folder is auto-watched"
+        assert joiner.user_id == 777, "ownerless joiner binds like the UI toggle does"
+        assert loads == [(-100392, 777, True)], (
+            "joiner loads history in full; the known member must NOT reload"
+        )
+        assert get_folder_watch_slice() == [
+            {"folder_id": 4, "watching": True, "chat_ids": [-100391, -100392]}
+        ]
+        assert manager._folder_membership_baseline == {(4, -100391), (4, -100392)}
+
+        # The token is deleted -> the next pass mutes the folder; the chats
+        # are NOT unloaded (unwatching existing chats is out of scope).
+        async with get_session_factory()() as session:
+            await session.execute(text("DELETE FROM auth_tokens"))
+            await session.commit()
+        await manager._poll_folders_once()
+        assert get_folder_watch_slice() == [
+            {"folder_id": 4, "watching": False, "chat_ids": [-100391, -100392]}
+        ]
+        assert (await _chat(-100391)).watching is True, "muting never unloads chats"
+        assert (await _chat(-100392)).watching is True, "muting never unloads chats"
+        assert loads == [(-100392, 777, True)], "no history reload after the mute"
+    finally:
+        publish_folder_watch_slice(None)
 
 
 async def test_unknown_chat_kept_pending_with_warning(db, monkeypatch, caplog):

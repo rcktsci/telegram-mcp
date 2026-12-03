@@ -91,7 +91,7 @@ your MCP client at `http://localhost:8001/mcp` with `Authorization: Bearer <agen
 | `telegram.api_hash`       | Telegram API hash                                  |
 | `telegram.sessions[]`     | Telethon session strings, one per account          |
 | `history_sweep.interval_hours` | History sweep period (default 6.0)            |
-| `folder_poll.interval_seconds` | Folder poll period; derives folder watching from agent tokens and materializes their members (default 300) |
+| `folder_poll.interval_seconds` | Folder poll period; derives folder watching from agent tokens and materializes the folders' members (default 300) |
 
 Environment overrides: `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`,
 `UI_MASTER_TOKEN`, `MEDIA_LINKS_PUBLIC_URL`, `MEDIA_LINKS_TTL_SECONDS`,
@@ -101,13 +101,15 @@ Environment overrides: `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`
 
 A folder is watching exactly while at least one agent token lists it in `folder_ids`; the folder
 poll (`folder_poll.interval_seconds`, 300 s default) reconciles `folders.watching` with the tokens
-at the head of every pass. A token that gains a folder makes the folder watching on the next poll,
-and every known folder member then gets `chats.watching=True` — chats new to watching load their
-history in full, and a folder discovered fresh by Telegram starts materializing one extra pass
-later (worst case ~10 minutes). When the last token for a folder is deleted, the folder goes muted
-on the next poll: `chats.watching` and stored messages are untouched, and the deleted token's
-holders lose access at their next request. Materialization is True-only — chats outside watching
-folders keep whatever the owner set, so the manual watch toggle stays meaningful there, and
+at the head of every pass. A token that gains a folder makes the folder watching on the next poll
+and materializes the folders' existing members (`chats.watching=True`) — no mass history reload:
+their history is backfilled by the regular history sweep, while chats that JOIN a watching folder
+between passes are genuinely new to watching and load their history in full. A folder discovered
+fresh by Telegram starts materializing one extra pass later (worst case ~10 minutes). When the last
+token for a folder is deleted, the folder goes muted on the next poll: stored messages are
+untouched, chats keep their current flag (owner- or folder-set), and the deleted token's holders
+lose access at their next request. Materialization is True-only — chats outside watching folders
+keep their current flag (owner- or folder-set), so the manual watch toggle stays meaningful, and
 membership in a muted folder never watches a chat.
 
 ## Database
