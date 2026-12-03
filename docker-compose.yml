@@ -12,7 +12,7 @@ services:
     restart: unless-stopped
 
   telegram-mcp:
-    image: ghcr.io/rcktsci/telegram-mcp:2026-10-24
+    image: ghcr.io/rcktsci/telegram-mcp:2026-12-03
     pull_policy: always
     build: .
     depends_on:

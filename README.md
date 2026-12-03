@@ -151,4 +151,5 @@ docker run --rm --network tgmcreview-net `
 ```
 
 Pushes to `main`/`master` run the test suite (PostgreSQL service container) and publish
-the image to `ghcr.io/rcktsci/telegram-mcp:YYYY-MM-DD`.
+the image as `ghcr.io/rcktsci/telegram-mcp:2026-12-03`. The tag is the Novosibirsk
+calendar date, so a same-day push overwrites it.
