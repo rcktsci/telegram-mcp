@@ -282,10 +282,12 @@ async def test_refresh_keeps_flags_outside_watching_folders(db, monkeypatch):
     assert (await _read_chat(1313)).watching is False, "folder-less chat: OFF stays"
 
 
-async def test_refresh_missing_folder_row_defaults_to_watched(db, monkeypatch):
-    """A folder seen in the overview with no policy row yet (first ever
-    refresh for it) counts as watched — the same default the poll's merged
-    slice carries for brand-new folders."""
+async def test_refresh_missing_folder_row_defaults_to_muted(db, monkeypatch):
+    """A folder seen in the overview with no policy row yet counts as
+    MUTED for this pass — watching is derived from tokens by the poll's
+    reconcile, and the row created here starts muted (server default, no
+    default-True anywhere; that default is what let the SDLC folder
+    auto-watch 26 chats with no token at all)."""
     await _seed_chat(1320, watching=False)
 
     async def fake_fetch():
@@ -294,7 +296,7 @@ async def test_refresh_missing_folder_row_defaults_to_watched(db, monkeypatch):
     monkeypatch.setattr(folders_module, "fetch_folders_connected", fake_fetch)
     await refresh_folders()
 
-    assert (await _read_chat(1320)).watching is True
+    assert (await _read_chat(1320)).watching is False
 
 
 async def test_concurrent_refreshes_serialize_on_lock(db, monkeypatch):

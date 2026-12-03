@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import BigInteger, Boolean, DateTime, Index, Integer, String, Text, true
+from sqlalchemy import BigInteger, Boolean, DateTime, Index, Integer, String, Text, false
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -43,11 +43,12 @@ class Folder(Base):
     # Telegram shows it, there is no surrogate identity to carry.
     folder_id: Mapped[int] = mapped_column(Integer, primary_key=True)
     title: Mapped[str] = mapped_column(String(255), nullable=False)
-    # Acceptance policy: chats in this folder are watched. Owned by the
-    # operator (UI/API) — the overview refresh never flips it; new folders
-    # start watched. The server default carries the "watched by default"
-    # fact for raw-SQL upserts (refresh path), the ORM default mirrors it.
-    watching: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
+    # Acceptance policy, DERIVED: watching ⇔ at least one auth token lists
+    # this folder in folder_ids — reconcile_folder_watching() recomputes
+    # the flag on every folder poll, nobody hand-sets it (no UI toggle, no
+    # config). New rows start muted (server default false, migration 019):
+    # a folder without a token never becomes watching.
+    watching: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     # Last time the live overview showed this folder: staleness marker for
     # folders deleted on the Telegram side (rows are kept, never deleted).
     last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))

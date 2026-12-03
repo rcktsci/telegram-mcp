@@ -28,11 +28,12 @@ import asyncio
 import contextlib
 import logging
 import types
+import uuid
 from datetime import datetime, timezone
 
 from sqlalchemy import select, text
 
-from src.db import Chat, Folder, Message, get_session_factory
+from src.db import AuthToken, Chat, Folder, Message, get_session_factory
 from src.telegram.client import TelegramMessage
 from src.telegram.folders import get_folder_watch_slice, publish_folder_watch_slice
 from src.telegram.worker import TelegramWorker
@@ -58,6 +59,17 @@ async def _seed_chat(
 async def _seed_folder(folder_id: int, watching: bool) -> None:
     async with get_session_factory()() as session:
         session.add(Folder(folder_id=folder_id, title=f"Папка {folder_id}", watching=watching))
+        await session.commit()
+
+
+async def _seed_token(folder_ids: list[int]) -> None:
+    """A token referencing the given folders: watching is token-derived,
+    so a poll pass keeps a folder watching only while such a token exists
+    (reconcile_folder_watching runs at the head of every pass)."""
+    async with get_session_factory()() as session:
+        session.add(
+            AuthToken(token=str(uuid.uuid4()), comment="scope", folder_ids=folder_ids)
+        )
         await session.commit()
 
 
@@ -150,6 +162,7 @@ async def test_poll_loop_marks_new_members_watched(db, monkeypatch):
     full-history load path starts."""
     await _seed_chat(-100111)
     await _seed_folder(4, watching=True)
+    await _seed_token([4])
 
     _patch_refresh(monkeypatch, [{"folder_id": 4, "title": "Политота", "chat_ids": [-100111]}])
 
@@ -182,6 +195,7 @@ async def test_first_pass_after_restart_leaves_longstanding_members_alone(db, mo
     itself must not touch it."""
     await _seed_chat(-100121, in_folders=[4])
     await _seed_folder(4, watching=True)
+    await _seed_token([4])
     _patch_refresh(monkeypatch, [{"folder_id": 4, "title": "f", "chat_ids": [-100121]}])
 
     manager = _manager(baseline=None, worker=_FakeWorker(user_id=777))
@@ -222,6 +236,7 @@ async def test_corrupt_in_folders_cell_does_not_break_the_pass(db, monkeypatch):
         await session.commit()
 
     await _seed_folder(4, watching=True)
+    await _seed_token([4])
     _patch_refresh(monkeypatch, [{"folder_id": 4, "title": "f", "chat_ids": [-100991]}])
 
     manager = _manager(baseline=set(), worker=_FakeWorker(user_id=777))
@@ -255,6 +270,7 @@ async def test_downtime_addition_auto_watched_on_first_poll_after_restart(db, mo
     await _seed_chat(-100211, in_folders=[7])
     await _seed_folder(7, watching=False)
     await _seed_folder(4, watching=True)
+    await _seed_token([4])
     _patch_refresh(monkeypatch, [{"folder_id": 4, "title": "f", "chat_ids": [-100211]}])
 
     manager = _manager(baseline=None, worker=_FakeWorker(user_id=777))
@@ -282,6 +298,7 @@ async def test_already_watching_member_never_reloads_full_history(db, monkeypatc
     reload, and the owner is never reassigned."""
     await _seed_chat(-100231, watching=True, user_id=42, in_folders=[4])
     await _seed_folder(4, watching=True)
+    await _seed_token([4])
     _patch_refresh(monkeypatch, [{"folder_id": 4, "title": "f", "chat_ids": [-100231]}])
 
     manager = _manager(baseline=set(), worker=_FakeWorker(user_id=777))
@@ -309,6 +326,7 @@ async def test_full_history_loads_pause_between_chats(db, monkeypatch):
     await _seed_chat(-100241)
     await _seed_chat(-100242)
     await _seed_folder(4, watching=True)
+    await _seed_token([4])
     _patch_refresh(
         monkeypatch,
         [{"folder_id": 4, "title": "f", "chat_ids": [-100241, -100242]}],
@@ -336,6 +354,7 @@ async def test_unknown_watching_member_discovered_in_same_pass(db, monkeypatch):
     upserted, and auto-watched on the SAME pass — it must not wait up to a
     full dialogs-sync cycle (~4h) before being watched."""
     await _seed_folder(4, watching=True)
+    await _seed_token([4])
     _patch_refresh(monkeypatch, [{"folder_id": 4, "title": "f", "chat_ids": [-100999777]}])
 
     listener = _FakeDiscoveringListener(
@@ -375,6 +394,7 @@ async def test_discovery_failure_keeps_pending_and_retries(db, monkeypatch, capl
     (warned once), and is retried on a later pass — where a successful
     resolution ends in the normal auto-watch."""
     await _seed_folder(4, watching=True)
+    await _seed_token([4])
     _patch_refresh(monkeypatch, [{"folder_id": 4, "title": "f", "chat_ids": [-100999666]}])
 
     listener = _FakeDiscoveringListener({-100999666: RuntimeError("peer not found")})
@@ -448,12 +468,63 @@ async def test_new_member_of_muted_folder_not_watched(db, monkeypatch):
     assert manager._folder_membership_baseline == {(4, -100131)}
 
 
+async def test_poll_pass_reconciles_watching_from_tokens(db, monkeypatch):
+    """The pass derives watching from auth_tokens BEFORE reading prior
+    state and building the slice: a token created for a muted folder makes
+    the very next pass flip the slice (and materialize the member); a
+    deleted token mutes the folder on a later pass while the chat keeps
+    its flag."""
+    await _seed_chat(-100391)
+    await _seed_folder(4, watching=False)  # row exists, muted: no token yet
+
+    _patch_refresh(monkeypatch, [{"folder_id": 4, "title": "f", "chat_ids": [-100391]}])
+    manager = _manager(baseline=set(), worker=_FakeWorker(user_id=777))
+    loads: list[tuple[int, int, bool]] = []
+
+    async def fake_load(chat_id, user_id, full_history=False):
+        loads.append((chat_id, user_id, full_history))
+
+    manager.load_history = fake_load
+
+    await manager._poll_folders_once()
+    assert (await _chat(-100391)).watching is False, "no token -> folder stays muted"
+    assert get_folder_watch_slice() == [
+        {"folder_id": 4, "watching": False, "chat_ids": [-100391]}
+    ]
+
+    # The token appears (UI/API) -> the NEXT pass reconciles watching and
+    # publishes the fresh flag in the same pass.
+    await _seed_token([4])
+    await manager._poll_folders_once()
+    chat = await _chat(-100391)
+    assert chat.watching is True, "token appeared -> folder watched, member auto-watched"
+    assert chat.user_id == 777
+    assert loads == [(-100391, 777, True)]
+    assert get_folder_watch_slice() == [
+        {"folder_id": 4, "watching": True, "chat_ids": [-100391]}
+    ]
+
+    # The token is deleted -> the next pass mutes the folder; the chat is
+    # NOT unloaded (unwatching existing chats is out of scope).
+    async with get_session_factory()() as session:
+        await session.execute(text("DELETE FROM auth_tokens"))
+        await session.commit()
+    await manager._poll_folders_once()
+    assert get_folder_watch_slice() == [
+        {"folder_id": 4, "watching": False, "chat_ids": [-100391]}
+    ]
+    assert (await _chat(-100391)).watching is True, "muting never unloads chats"
+    assert loads == [(-100391, 777, True)], "no history reload after the mute"
+    publish_folder_watch_slice(None)
+
+
 async def test_unknown_chat_kept_pending_with_warning(db, monkeypatch, caplog):
     """A chat that is not in the chats table cannot be upserted (no title):
     it is skipped with a warning AND kept out of the baseline (pending), so
     the pass after the dialogs sync creates the row can still auto-watch it."""
     await _seed_chat(-100141)
     await _seed_folder(4, watching=True)
+    await _seed_token([4])
     _patch_refresh(
         monkeypatch,
         [{"folder_id": 4, "title": "f", "chat_ids": [-100141, -100999888]}],
@@ -486,6 +557,7 @@ async def test_pending_chat_auto_watched_after_dialog_sync_creates_row(db, monke
     then inserts the row; the next pass sees its pair as new -> watching=True
     + full history."""
     await _seed_folder(4, watching=True)
+    await _seed_token([4])
     _patch_refresh(monkeypatch, [{"folder_id": 4, "title": "f", "chat_ids": [-100181]}])
 
     manager = _manager(baseline=set(), worker=_FakeWorker(user_id=777))
@@ -517,6 +589,7 @@ async def test_pending_chat_auto_watched_after_dialog_sync_creates_row(db, monke
 async def test_leaving_watching_folder_changes_nothing(db, monkeypatch):
     await _seed_chat(-100151, watching=True, user_id=42)
     await _seed_folder(4, watching=True)
+    await _seed_token([4])
     # The chat left the folder: overview no longer lists it.
     _patch_refresh(monkeypatch, [{"folder_id": 4, "title": "f", "chat_ids": []}])
 
@@ -542,6 +615,7 @@ async def test_failed_poll_keeps_previous_baseline_and_slice(db, monkeypatch):
     never break ingest."""
     await _seed_chat(-100161)
     await _seed_folder(4, watching=True)
+    await _seed_token([4])
 
     previous_slice = [{"folder_id": 4, "watching": True, "chat_ids": [-100161]}]
     publish_folder_watch_slice(previous_slice)

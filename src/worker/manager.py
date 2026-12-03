@@ -6,7 +6,11 @@ from sqlalchemy import case, func, select
 
 from src.config import get_settings
 from src.db import Chat, ChatRepository, Folder, get_session_factory
-from src.telegram.folders import publish_folder_watch_slice, refresh_folders
+from src.telegram.folders import (
+    publish_folder_watch_slice,
+    reconcile_folder_watching,
+    refresh_folders,
+)
 from src.telegram.worker import TelegramWorker
 
 logger = logging.getLogger(__name__)
@@ -278,6 +282,10 @@ class WorkerManager:
         materializes chats.watching for every watching-folder member.
         """
         try:
+            # Watching derives from tokens (design 2026-12-03): reconcile
+            # the flags BEFORE prior state is read and the slice is built,
+            # so this pass diffs and publishes the fresh watching state.
+            await reconcile_folder_watching()
             prior_membership, prior_watching_ids = await self._read_prior_folder_state()
 
             overview = await refresh_folders()
@@ -355,8 +363,9 @@ class WorkerManager:
 
         chat_ids come from the live overview, watching from the Folder row
         (the refresh upserted rows for every folder in this overview first,
-        so a missing row is pathological; it defaults to watched, the same
-        "new folders start watched" default the table carries).
+        so a missing row is pathological; it counts as muted — watching is
+        token-derived, and a folder without a reconciled row behind it
+        never gates ingest).
         """
         async with get_session_factory()() as session:
             rows = (await session.execute(select(Folder))).scalars().all()
@@ -364,7 +373,7 @@ class WorkerManager:
         return [
             {
                 "folder_id": folder["folder_id"],
-                "watching": watching_by_id.get(folder["folder_id"], True),
+                "watching": watching_by_id.get(folder["folder_id"], False),
                 "chat_ids": list(folder.get("chat_ids") or ()),
             }
             for folder in overview

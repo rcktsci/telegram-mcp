@@ -92,11 +92,12 @@ async def fetch_folders() -> Optional[list[dict]]:
 async def persist_folder_policy(overview: list[dict]) -> None:
     """Upsert the folders policy table with what the overview shows now.
 
-    watching is deliberately absent from the write: the flag belongs to
-    the owner (UI/API), new rows take the watched-by-default column
-    default, and existing rows keep whatever the owner decided. Rows for
-    folders no longer in the overview stay put — their last_seen_at goes
-    stale; removal semantics are not this function's job.
+    watching is deliberately absent from the write: the flag is derived
+    from the auth tokens (reconcile_folder_watching), new rows take the
+    muted-by-default column default (migration 019), and existing rows
+    keep whatever the last reconcile computed. Rows for folders no longer
+    in the overview stay put — their last_seen_at goes stale; removal
+    semantics are not this function's job.
     """
     if not overview:
         return
@@ -115,14 +116,45 @@ async def persist_folder_policy(overview: list[dict]) -> None:
         await session.commit()
 
 
+async def reconcile_folder_watching() -> None:
+    """Recompute folders.watching from the auth tokens' folder_ids.
+
+    Binding semantics (design 2026-12-03): a folder is watching exactly
+    when at least one auth token lists it in folder_ids — the flag is the
+    union of all tokens' folder_ids, no defaults involved. One UPDATE
+    rewrites the flag for every stored row: a folder whose token was
+    deleted goes muted, a newly referenced folder goes watched.
+
+    chats.* is NOT touched: muting a folder never unloads its chats
+    (unwatching existing chats is explicitly out of scope) — access is
+    revoked through token resolve, which reads in_folders. The jsonb_typeof
+    guard is the resolve-SQL precedent (src/mcp/auth.py): a scalar/corrupt
+    folder_ids cell counts as "no folders" instead of reading as that very
+    folder id or breaking the pass. Called by the folder poll BEFORE prior
+    state is read, so the same pass sees the fresh watching flags.
+    """
+    async with get_session_factory()() as session:
+        await session.execute(
+            text(
+                "UPDATE folders "
+                "SET watching = EXISTS ("
+                "  SELECT 1 FROM auth_tokens t"
+                "  WHERE jsonb_typeof(t.folder_ids) = 'array'"
+                "    AND t.folder_ids @> to_jsonb(folders.folder_id)"
+                ")"
+            )
+        )
+        await session.commit()
+
+
 async def _watching_folder_ids(overview: list[dict]) -> set[int]:
     """Folder ids of THIS overview whose policy says "watch".
 
-    The policy lives in the folders table; a folder with no row yet
-    (first time in the overview) counts as watched — the same default
-    the poll's merged slice carries ("new folders start watched"). Read
-    before persist_folder_policy() runs: that write keeps existing
-    flags, so this is the pre-refresh policy either way.
+    The policy lives in the folders table and is token-derived
+    (reconcile_folder_watching runs at the head of every poll pass). A
+    folder with no row yet counts as MUTED — no default-True: a brand-new
+    folder starts materializing only after its row exists and a reconcile
+    saw a token for it.
     """
     async with get_session_factory()() as session:
         rows = (await session.execute(select(Folder))).scalars().all()
@@ -130,7 +162,7 @@ async def _watching_folder_ids(overview: list[dict]) -> set[int]:
     return {
         folder["folder_id"]
         for folder in overview
-        if watching_by_id.get(folder["folder_id"], True)
+        if watching_by_id.get(folder["folder_id"], False)
     }
 
 
